@@ -352,6 +352,10 @@
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>
           <span>Selection Center</span>
         </button>
+        <button id="nav-emails" class="nav-item" type="button" hidden>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+          <span>Email Center</span>
+        </button>
         <button id="nav-activity" class="nav-item" type="button">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
           <span>Activity</span>
@@ -545,6 +549,28 @@
           </div>
         </header>
         <div id="sel-content"></div>
+      </section>
+
+      <!-- ADMIN EMAIL COMMUNICATION CENTER (SECRETARY & EVENT LEAD ONLY) -->
+      <section id="emails-view" class="page-section" hidden aria-labelledby="emails-title">
+        <header class="event-header">
+          <div>
+            <p class="pill lavender">Admin Communication</p>
+            <h1 id="emails-title">Email Center</h1>
+            <p class="muted-note">Compose emails, manage reusable templates, schedule campaigns, and inspect delivery logs for club members, applicants, and manual lists.</p>
+          </div>
+          <div class="event-actions">
+            <span id="email-mode-badge" class="pill lavender">Console Dry-Run</span>
+            <button id="email-new-btn" type="button" class="primary">+ New Email</button>
+          </div>
+        </header>
+        <div class="org-mini-grid email-stats-grid">
+          <div class="org-mini-stat"><span>Total campaigns</span><strong id="email-stat-total">0</strong></div>
+          <div class="org-mini-stat"><span>Scheduled</span><strong id="email-stat-scheduled">0</strong></div>
+          <div class="org-mini-stat"><span>Emails sent</span><strong id="email-stat-sent">0</strong></div>
+          <div class="org-mini-stat"><span>Delivery issues</span><strong id="email-stat-issues">0</strong></div>
+        </div>
+        <div id="emails-content"></div>
       </section>
 
       <!-- EVENTS GALLERY VIEW -->

@@ -612,6 +612,49 @@ button.danger:hover { background: #FFE4E6; border-color: #FDA4AF; color: #881337
 .pill.assessment_pending, .pill.interview_scheduled, .pill.waitlisted { background: #FEF3C7; color: #92400E; }
 .pill.upcoming, .pill.pending { background: #F1F5F9; color: #64748B; }
 
+/* Email Center */
+.email-stats-grid { padding: 0; margin-bottom: 1rem; }
+.email-compose-panel { padding: 0; }
+.email-compose-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(260px, .95fr); gap: 1.2rem; padding: 0 1.1rem 1.2rem; align-items: start; }
+.email-form-col { display: grid; gap: .88rem; }
+.email-preview-col { display: grid; gap: .85rem; }
+.email-info-card {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 12px;
+  padding: .95rem 1rem; display: grid; gap: .45rem;
+}
+.email-info-card strong { font-size: .92rem; }
+.email-var-row { display: flex; flex-wrap: wrap; align-items: center; gap: .38rem; }
+.email-var-row small { color: var(--muted); font-weight: 600; margin-right: .2rem; }
+.email-var-chip {
+  font-size: .78rem; padding: .24rem .55rem; border-radius: 99px;
+  background: var(--lavender); color: var(--accent); border: 1px solid #D4CCFB; font-weight: 650;
+}
+.email-var-chip:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+.email-submit-row { padding-top: .35rem; justify-content: flex-end; }
+.email-recipient-preview {
+  list-style: none; margin: 0; padding: 0; max-height: 360px; overflow-y: auto;
+  display: grid; gap: .42rem;
+}
+.email-recipient-preview li {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 9px;
+  padding: .5rem .68rem; display: grid; gap: .08rem;
+}
+.email-recipient-preview li strong { font-size: .86rem; }
+.email-recipient-preview li small { font-size: .76rem; color: var(--muted); word-break: break-all; }
+.email-list-item { align-items: center; gap: .75rem; flex-wrap: wrap; }
+.email-log-summary { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.email-body-preview { white-space: pre-wrap; margin-top: .35rem; font-size: .9rem; color: var(--ink); }
+.email-log-table { max-height: 280px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; }
+.pill.sent { background: #DCFCE7; color: #166534; }
+.pill.scheduled, .pill.sending { background: #E0E7FF; color: #3730A3; }
+.pill.partial, .pill.skipped { background: #FEF3C7; color: #92400E; }
+.pill.failed { background: #FFE4E6; color: #9F1239; }
+.pill.cancelled { background: #F1F5F9; color: #475569; }
+
+@media (max-width: 980px) {
+  .email-compose-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* Responsive adjustments */
 @media (max-width: 1120px) {
   .metrics-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }

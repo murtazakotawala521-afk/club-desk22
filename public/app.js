@@ -1,4 +1,5 @@
 import { createOpportunityModule } from '/opportunities.js'
+import { createEmailModule } from '/emails.js'
 
 const byId = id => document.getElementById(id)
 const editor = byId('editor')
@@ -159,6 +160,7 @@ function setSidebarState(page, currentEventId = null) {
     opportunities: 'nav-opportunities',
     applications: 'nav-applications',
     selection: 'nav-selection',
+    emails: 'nav-emails',
     activity: 'nav-activity'
   }
   for (const [key, id] of Object.entries(navMap)) {
@@ -173,7 +175,7 @@ function setSidebarState(page, currentEventId = null) {
 }
 
 function hideAllPages() {
-  for (const id of ['dashboard-view', 'opportunities-view', 'applications-view', 'selection-view', 'events-view', 'team-view', 'activity-view', 'event-board']) {
+  for (const id of ['dashboard-view', 'opportunities-view', 'applications-view', 'selection-view', 'emails-view', 'events-view', 'team-view', 'activity-view', 'event-board']) {
     byId(id).hidden = true
   }
 }
@@ -192,6 +194,7 @@ async function openWorkspace(person) {
   byId('events-new-btn').hidden = !canManage()
   byId('new-task').hidden = !canManage()
   byId('nav-selection').hidden = !canManage()
+  byId('nav-emails').hidden = !canManage()
   const [events, dash] = await Promise.all([api('events'), api('dashboard')])
   cachedEvents = events
   if (events[0]) lastEventId = events[0].id
@@ -553,6 +556,23 @@ async function openSelectionCenter(preferredOppId = null) {
   byId('breadcrumb').textContent = 'Workspace / Selection Center'
   byId('event-date').textContent = displayDay(dashboardData?.today || new Date().toISOString().slice(0, 10))
   byId('selection-view').hidden = false
+}
+
+async function openEmailCenter() {
+  if (!canManage()) {
+    report(new Error('Only a Secretary or Event lead can open the Email Center.'))
+    return
+  }
+  eventId = null
+  byId('notice').textContent = ''
+  byId('notice').classList.remove('success')
+  hideAllPages()
+  setSidebarState('emails')
+  await emailMod.openEmailCenter()
+  if (activePage !== 'emails') return
+  byId('breadcrumb').textContent = 'Workspace / Email Center'
+  byId('event-date').textContent = displayDay(dashboardData?.today || new Date().toISOString().slice(0, 10))
+  byId('emails-view').hidden = false
 }
 
 async function openEventsGallery() {
@@ -955,6 +975,18 @@ const oppMod = createOpportunityModule({
   openSelectionCenter
 })
 
+const emailMod = createEmailModule({
+  byId,
+  node,
+  button,
+  field,
+  api,
+  canManage,
+  setupEditor,
+  closeEditor: () => editor.close(),
+  report
+})
+
 function setupRevealObserver() {
   const items = document.querySelectorAll('.reveal')
   if (!('IntersectionObserver' in window)) {
@@ -1245,6 +1277,7 @@ byId('nav-team').addEventListener('click', () => openTeamManagement().catch(repo
 byId('nav-opportunities').addEventListener('click', () => openOpportunityHub().catch(report))
 byId('nav-applications').addEventListener('click', () => openMyApplications().catch(report))
 byId('nav-selection').addEventListener('click', () => openSelectionCenter().catch(report))
+byId('nav-emails').addEventListener('click', () => openEmailCenter().catch(report))
 byId('nav-activity').addEventListener('click', () => openClubActivity().catch(report))
 
 byId('dash-open-opps').addEventListener('click', () => openOpportunityHub().catch(report))

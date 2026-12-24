@@ -153,6 +153,56 @@ db.exec(`
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS email_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'General',
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_by TEXT NOT NULL REFERENCES people(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS email_campaigns (
+    id TEXT PRIMARY KEY,
+    created_by TEXT NOT NULL REFERENCES people(id),
+    audience_type TEXT NOT NULL CHECK(audience_type IN (
+      'organizing_team','event_team','opportunity_applicants','recruitment_team','all_students','manual'
+    )),
+    audience_ref_id TEXT DEFAULT NULL,
+    audience_filter TEXT NOT NULL DEFAULT '',
+    audience_label TEXT NOT NULL DEFAULT '',
+    reply_to TEXT NOT NULL DEFAULT '',
+    template_id TEXT REFERENCES email_templates(id) ON DELETE SET NULL DEFAULT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    manual_recipients TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'console',
+    status TEXT NOT NULL CHECK(status IN ('draft','scheduled','sending','sent','partial','failed','cancelled')) DEFAULT 'draft',
+    scheduled_for TEXT DEFAULT NULL,
+    sent_at TEXT DEFAULT NULL,
+    recipient_count INTEGER NOT NULL DEFAULT 0,
+    sent_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    skipped_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS email_recipients (
+    id INTEGER PRIMARY KEY,
+    campaign_id TEXT NOT NULL REFERENCES email_campaigns(id) ON DELETE CASCADE,
+    person_id TEXT REFERENCES people(id) DEFAULT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL,
+    rendered_subject TEXT NOT NULL DEFAULT '',
+    rendered_body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('pending','sent','failed','skipped')) DEFAULT 'pending',
+    provider_message_id TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    sent_at TEXT DEFAULT NULL,
+    UNIQUE(campaign_id, email)
+  );
   CREATE INDEX IF NOT EXISTS tasks_by_event ON tasks(event_id);
   CREATE INDEX IF NOT EXISTS activity_by_task ON activity(task_id);
   CREATE INDEX IF NOT EXISTS blockers_by_task ON blockers(task_id);
@@ -162,6 +212,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS results_by_app ON candidate_round_results(application_id);
   CREATE INDEX IF NOT EXISTS interviews_by_app ON interviews(application_id);
   CREATE INDEX IF NOT EXISTS team_members_by_team ON recruitment_team_members(team_id);
+  CREATE INDEX IF NOT EXISTS email_campaigns_by_status ON email_campaigns(status, scheduled_for);
+  CREATE INDEX IF NOT EXISTS email_recipients_by_campaign ON email_recipients(campaign_id);
 `)
 
 const taskColumns = db.prepare('PRAGMA table_info(tasks)').all()
@@ -247,4 +299,44 @@ if (openBlockedTasks.length) {
       if (reporter) insertBlocker.run(task.id, description, reporter, reportedAt)
     }
   })
+}
+
+// Seed reusable starter email templates only when the templates table is empty.
+if (!db.prepare('SELECT 1 FROM email_templates LIMIT 1').get()) {
+  const defaultCreator = db.prepare("SELECT id FROM people WHERE role IN ('Secretary', 'Event lead') ORDER BY CASE role WHEN 'Secretary' THEN 0 ELSE 1 END LIMIT 1").get()
+    || db.prepare('SELECT id FROM people LIMIT 1').get()
+  if (defaultCreator) {
+    const now = new Date().toISOString()
+    const insertTpl = db.prepare(
+      'INSERT INTO email_templates (id, name, category, subject, body, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    )
+    const starterTemplates = [
+      [
+        'tpl-event-checkin',
+        'Event Prep Check-In',
+        'Events',
+        'Quick check-in: {{event_title}} ({{event_day}})',
+        'Hi {{first_name}},\n\nAs we get closer to {{event_title}} on {{event_day}}, please review your assigned tasks on Club Desk and submit updates or flag any blockers early.\n\nThank you for helping everything run smoothly!\n\n— Club Desk Organizing Team'
+      ],
+      [
+        'tpl-applicant-update',
+        'Applicant Status Update',
+        'Selection',
+        'Update on your application for {{opportunity_title}}',
+        'Hi {{first_name}},\n\nThank you for applying to {{opportunity_title}} ({{organization}}).\n\nYour current application status is: {{status}}.\n\nPlease sign in to Club Desk -> My Applications for full details and next steps.\n\nBest regards,\nClub Desk Team'
+      ],
+      [
+        'tpl-team-announcement',
+        'General Club Announcement',
+        'General',
+        'Club Desk Announcement',
+        'Hi {{first_name}},\n\nWe wanted to share an important update with you from Campus Circle.\n\n[Write your announcement here]\n\nIf you have any questions, simply reply to this email.\n\nBest,\nClub Desk Team'
+      ]
+    ]
+    transaction(() => {
+      for (const [id, name, category, subject, body] of starterTemplates) {
+        insertTpl.run(id, name, category, subject, body, defaultCreator.id, now, now)
+      }
+    })
+  }
 }

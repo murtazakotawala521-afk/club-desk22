@@ -9,11 +9,17 @@ import {
   listOpportunities, listPublicOpportunities, listTeams, publishRoundResults,
   saveProfile, scheduleInterview, setOpportunityStatus, submitAssessment
 } from './opportunities.mjs'
+import {
+  cancelCampaign, createOrSendCampaign, createTemplate, deleteCampaign, deleteTemplate,
+  editCampaign, editTemplate, getCampaign, getEmailMeta, listCampaigns, listTemplates,
+  previewAudience, retryFailedRecipients, sendCampaignNow, startEmailScheduler
+} from './emails.mjs'
 
 const types = {
   '/': ['index.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
   '/opportunities.js': ['opportunities.js', 'text/javascript'],
+  '/emails.js': ['emails.js', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
   '/images/cover-build-day.jpg': ['images/cover-build-day.jpg', 'image/jpeg'],
   '/images/cover-showcase.jpg': ['images/cover-showcase.jpg', 'image/jpeg'],
@@ -36,14 +42,14 @@ function send(response, status, body, type = 'application/json') {
   response.end(type === 'application/json' ? JSON.stringify(body) : body)
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = 8192) {
   if (request.headers['content-type']?.split(';')[0] !== 'application/json') {
     throw new PlannerError(415, 'Use application/json.')
   }
   let body = ''
   for await (const chunk of request.setEncoding('utf8')) {
     body += chunk
-    if (body.length > 8192) {
+    if (body.length > maxBytes) {
       request.resume()
       throw new PlannerError(413, 'Request too large.')
     }
@@ -122,6 +128,36 @@ createServer(async (request, response) => {
       if (teamPath[2] === '/members') return send(response, 200, addTeamMember(teamPath[1], actor, payload))
       if (teamPath[2] === '/finalize') return send(response, 200, finalizeTeam(teamPath[1], actor))
     }
+    if (method === 'GET' && pathname === '/api/emails/meta') return send(response, 200, getEmailMeta(actor))
+    if (method === 'POST' && pathname === '/api/emails/preview') {
+      return send(response, 200, previewAudience(actor, await readJson(request, 65536)))
+    }
+    if (method === 'GET' && pathname === '/api/emails/templates') return send(response, 200, listTemplates(actor))
+    if (method === 'POST' && pathname === '/api/emails/templates') {
+      return send(response, 201, createTemplate(actor, await readJson(request, 65536)))
+    }
+    const emailTplPath = pathname.match(/^\/api\/emails\/templates\/([\w-]+)(\/edit|\/delete)$/)
+    if (emailTplPath && method === 'POST') {
+      const payload = await readJson(request, 65536)
+      if (emailTplPath[2] === '/edit') return send(response, 200, editTemplate(emailTplPath[1], actor, payload))
+      if (emailTplPath[2] === '/delete') return send(response, 200, deleteTemplate(emailTplPath[1], actor))
+    }
+    if (method === 'GET' && pathname === '/api/emails/campaigns') return send(response, 200, listCampaigns(actor))
+    if (method === 'POST' && pathname === '/api/emails/campaigns') {
+      return send(response, 201, await createOrSendCampaign(actor, await readJson(request, 65536)))
+    }
+    const emailCampPath = pathname.match(/^\/api\/emails\/campaigns\/([\w-]+)(\/edit|\/send|\/cancel|\/retry|\/delete)?$/)
+    if (emailCampPath && method === 'GET' && !emailCampPath[2]) {
+      return send(response, 200, getCampaign(emailCampPath[1], actor))
+    }
+    if (emailCampPath && method === 'POST' && emailCampPath[2]) {
+      const payload = await readJson(request, 65536)
+      if (emailCampPath[2] === '/edit') return send(response, 200, editCampaign(emailCampPath[1], actor, payload))
+      if (emailCampPath[2] === '/send') return send(response, 200, await sendCampaignNow(emailCampPath[1], actor))
+      if (emailCampPath[2] === '/cancel') return send(response, 200, cancelCampaign(emailCampPath[1], actor))
+      if (emailCampPath[2] === '/retry') return send(response, 200, await retryFailedRecipients(emailCampPath[1], actor))
+      if (emailCampPath[2] === '/delete') return send(response, 200, deleteCampaign(emailCampPath[1], actor))
+    }
     if (method === 'GET' && pathname === '/api/events') return send(response, 200, listEvents())
     if (method === 'POST' && pathname === '/api/events') {
       return send(response, 201, createEvent(actor, await readJson(request)))
@@ -150,5 +186,6 @@ createServer(async (request, response) => {
     return send(response, 500, { error: 'Something went wrong.' })
   }
 }).listen(Number(process.env.PORT || 3000), '127.0.0.1', function () {
+  startEmailScheduler()
   console.log('Club Event Planner at http://127.0.0.1:' + this.address().port)
 })
