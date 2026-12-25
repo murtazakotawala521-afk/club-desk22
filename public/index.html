@@ -633,6 +633,9 @@
           <div class="event-hero-body">
             <div><p id="event-status" class="pill"></p><h1 id="event-title"></h1><p id="goal"></p></div>
             <div class="event-actions">
+              <button id="register-event-btn" type="button" class="primary">Register</button>
+              <button id="edit-event-btn" type="button" hidden>Edit event</button>
+              <button id="cancel-event-btn" type="button" class="danger" hidden>Cancel event</button>
               <button id="ask-ai" type="button" aria-haspopup="dialog">Ask AI</button>
               <button id="new-task" class="primary" type="button" hidden>+ Add task</button>
             </div>
@@ -650,6 +653,7 @@
 
         <nav class="views" id="views" aria-label="Event views">
           <button type="button" data-view="board" aria-pressed="true">Task board</button>
+          <button type="button" data-view="registrations" id="tab-registrations" aria-pressed="false" hidden>Registrations</button>
           <button type="button" data-view="team" aria-pressed="false">Team</button>
           <button type="button" data-view="history" aria-pressed="false">Activity</button>
         </nav>
@@ -674,6 +678,17 @@
             <tbody id="tasks"></tbody>
           </table></div>
           <p id="empty" class="empty" hidden></p>
+        </section>
+
+        <section id="registrations" class="panel" hidden aria-labelledby="registrations-heading">
+          <div class="panel-top">
+            <h2 id="registrations-heading">Event registrations</h2>
+            <span id="registrations-summary" class="pill lavender">0 registered</span>
+          </div>
+          <div class="table-scroll"><table>
+            <thead><tr><th scope="col">Participant</th><th scope="col">Email</th><th scope="col">Registered</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+            <tbody id="registrations-body"></tbody>
+          </table></div>
         </section>
 
         <section id="team" class="panel" hidden aria-labelledby="team-heading">

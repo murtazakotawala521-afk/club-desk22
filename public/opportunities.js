@@ -406,18 +406,29 @@ export function createOpportunityModule(ctx) {
     })
   }
 
-  function openInterviewModal(app) {
-    setupEditor('Schedule Interview — ' + app.snapshot_name, [
-      field('Date and time', 'scheduledFor', { max: 80, placeholder: '2026-12-20 4:00 PM' }),
-      field('Location or meeting link', 'locationOrLink', { max: 300 }),
-      field('Notes for candidate', 'notes', { type: 'textarea', max: 600, required: false })
-    ], 'Schedule interview', async values => {
-      selectionData = await api('applications/' + app.id + '/interview', values)
-      byId('notice').classList.add('success')
-      byId('notice').textContent = 'Interview scheduled for ' + app.snapshot_name + '.'
-      closeEditor()
-      renderSelectionCenterBody()
-    })
+  function openInterviewModal(app, existing = null) {
+    setupEditor(
+      existing ? 'Reschedule Interview — ' + app.snapshot_name : 'Schedule Interview — ' + app.snapshot_name,
+      [
+        field('Date and time', 'scheduledFor', { max: 80, placeholder: '2026-12-20 4:00 PM', value: existing?.scheduled_for || '' }),
+        field('Location or meeting link', 'locationOrLink', { max: 300, value: existing?.location_or_link || '' }),
+        field('Notes / instructions for candidate', 'notes', { type: 'textarea', max: 600, required: false, value: existing?.notes || '' })
+      ],
+      existing ? 'Save & notify candidate' : 'Schedule interview',
+      async values => {
+        if (existing) {
+          selectionData = await api('interviews/' + existing.id + '/reschedule', values)
+          byId('notice').classList.add('success')
+          byId('notice').textContent = 'Interview rescheduled for ' + app.snapshot_name + ' (email queued).'
+        } else {
+          selectionData = await api('applications/' + app.id + '/interview', values)
+          byId('notice').classList.add('success')
+          byId('notice').textContent = 'Interview scheduled for ' + app.snapshot_name + ' (email queued).'
+        }
+        closeEditor()
+        renderSelectionCenterBody()
+      }
+    )
   }
 
   function exportApplicantsCsv(applicants) {
@@ -551,9 +562,10 @@ export function createOpportunityModule(ctx) {
           c4.append(node('span', candidateStatusLabels[app.status] || app.status, 'pill ' + app.status))
           const c5 = node('td')
           const rowBtns = node('div', undefined, 'opp-actions')
+          const latestInterview = (app.interviews || [])[0] || null
           rowBtns.append(
             button('Evaluate', () => openEvaluateModal(app), 'quiet primary'),
-            button('Interview', () => openInterviewModal(app), 'quiet')
+            button(latestInterview ? 'Reschedule' : 'Interview', () => openInterviewModal(app, latestInterview), 'quiet')
           )
           c5.append(rowBtns)
           tr.append(c1, c2, c3, c4, c5)

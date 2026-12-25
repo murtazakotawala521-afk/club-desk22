@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { db, transaction } from './store.mjs'
 import { manages, PlannerError } from './planner.mjs'
-import { getMailerStatus, isTestDomain, sanitizeHeader, sendSingleEmail } from './mailer.mjs'
+import { buildHtmlEmail, getMailerStatus, isTestDomain, isValidEmail, normalizeEmail, sanitizeHeader, sendSingleEmail } from './mailer.mjs'
+import {
+  buildUnsubscribeUrl,
+  isEmailAllowedByPreferences,
+  processTransactionalQueue,
+  recoverInterruptedTransactionalEmails,
+  refreshTransactionalDeliveryStatus,
+  syncAllEventReminders
+} from './notifications.mjs'
 
 const EMAIL_RE = /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]+$/
 const MAX_RECIPIENTS = 500
@@ -9,6 +17,7 @@ const SEND_CONCURRENCY = 3
 const AUDIENCE_TYPES = [
   'organizing_team',
   'event_team',
+  'event_participants',
   'opportunity_applicants',
   'recruitment_team',
   'all_students',
@@ -144,7 +153,7 @@ function parseManualRecipients(raw) {
   return { recipients, invalid }
 }
 
-function resolveAudience({ audienceType, audienceRefId, audienceFilter, manualRecipients } = {}) {
+function resolveAudience({ audienceType, audienceRefId, audienceFilter, manualRecipients, selectedEmails } = {}) {
   if (!AUDIENCE_TYPES.includes(audienceType)) {
     throw new PlannerError(400, 'Choose a valid recipient audience.')
   }
@@ -206,6 +215,27 @@ function resolveAudience({ audienceType, audienceRefId, audienceFilter, manualRe
         name: r.name,
         email: r.email,
         role: r.role,
+        eventTitle: event.title,
+        eventDay: event.day
+      })
+    }
+  } else if (audienceType === 'event_participants') {
+    if (!refId) throw new PlannerError(400, 'Select an event for the Event Participants audience.')
+    const event = eventById.get(refId)
+    if (!event) throw new PlannerError(404, 'Event not found.')
+    label = 'Event Participants · ' + event.title
+    const rows = db.prepare(`
+      SELECT r.person_id, r.name, r.email, r.status
+      FROM event_registrations r
+      WHERE r.event_id = ? AND r.status = 'registered'
+      ORDER BY r.registered_at DESC
+    `).all(refId)
+    for (const r of rows) {
+      pushUnique({
+        personId: r.person_id,
+        name: r.name,
+        email: r.email,
+        role: 'Participant',
         eventTitle: event.title,
         eventDay: event.day
       })
@@ -281,6 +311,13 @@ function resolveAudience({ audienceType, audienceRefId, audienceFilter, manualRe
     label = 'Manual List (' + recipients.length + ')'
   }
 
+  // Allow admins to narrow audience to explicitly selected recipients.
+  if (Array.isArray(selectedEmails) && selectedEmails.length > 0) {
+    const allowed = new Set(selectedEmails.map(e => normalizeEmail(e)).filter(isValidEmail))
+    recipients = recipients.filter(r => allowed.has(r.email))
+    label += ` (${recipients.length} selected)`
+  }
+
   if (recipients.length > MAX_RECIPIENTS) {
     throw new PlannerError(400, `Maximum ${MAX_RECIPIENTS} recipients per campaign (got ${recipients.length}).`)
   }
@@ -348,7 +385,7 @@ async function dispatchCampaign(campaignId) {
 
   const updateRec = db.prepare(`
     UPDATE email_recipients
-    SET status = ?, provider_message_id = ?, error = ?, sent_at = ?
+    SET status = ?, provider_message_id = ?, delivery_status = ?, attempts = attempts + 1, error = ?, sent_at = ?
     WHERE id = ?
   `)
 
@@ -356,19 +393,31 @@ async function dispatchCampaign(campaignId) {
   const workers = Array.from({ length: Math.min(SEND_CONCURRENCY, Math.max(1, pending.length)) }, async () => {
     while (index < pending.length) {
       const rec = pending[index++]
+      // Respect recipient communication preferences before sending campaign emails.
+      if (!isEmailAllowedByPreferences(rec.email, 'announcement')) {
+        updateRec.run('skipped', '', 'unsubscribed', 'Recipient unsubscribed from announcements.', null, rec.id)
+        continue
+      }
+      const unsubscribeUrl = buildUnsubscribeUrl(rec.email, rec.person_id)
+      const subj = rec.rendered_subject || campaign.subject
+      const bodyText = rec.rendered_body || campaign.body
       const result = await sendSingleEmail({
         to: rec.email,
         toName: rec.name,
-        subject: rec.rendered_subject || campaign.subject,
-        text: rec.rendered_body || campaign.body,
+        subject: subj,
+        text: bodyText,
+        html: buildHtmlEmail(subj, bodyText, { unsubscribeUrl }),
         replyTo: campaign.reply_to,
         campaignId: campaign.id,
-        recipientId: rec.id
+        recipientId: rec.id,
+        unsubscribeUrl,
+        tags: [{ name: 'type', value: 'campaign' }, { name: 'audience', value: campaign.audience_type }]
       })
       const now = new Date().toISOString()
       updateRec.run(
         result.status,
         result.messageId || '',
+        result.deliveryStatus || result.status,
         result.error || '',
         result.status === 'sent' ? now : null,
         rec.id
@@ -397,8 +446,9 @@ function hydrateCampaignRecipients(campaignId, recipients, subject, body) {
 export function getEmailMeta(actor) {
   requireEmailAdmin(actor)
   const events = db.prepare(`
-    SELECT e.id, e.title, e.day,
-           (SELECT count(DISTINCT t.owner_id) FROM tasks t WHERE t.event_id = e.id AND t.archived_at IS NULL AND t.owner_id IS NOT NULL) AS team_count
+    SELECT e.id, e.title, e.day, e.status,
+           (SELECT count(DISTINCT t.owner_id) FROM tasks t WHERE t.event_id = e.id AND t.archived_at IS NULL AND t.owner_id IS NOT NULL) AS team_count,
+           (SELECT count(*) FROM event_registrations r WHERE r.event_id = e.id AND r.status = 'registered') AS participant_count
     FROM events e ORDER BY e.day, e.title
   `).all()
   const opportunities = db.prepare(`
@@ -441,13 +491,63 @@ export function previewAudience(actor, body = {}) {
     count: resolved.count,
     invalid: resolved.invalid,
     testDomainCount: resolved.testDomainCount,
-    recipients: resolved.recipients.slice(0, 100).map(r => ({
+    recipients: resolved.recipients.slice(0, 200).map(r => ({
       name: r.name,
       email: r.email,
       role: r.vars.role || '',
       isTestDomain: isTestDomain(r.email)
     })),
-    truncated: resolved.recipients.length > 100
+    truncated: resolved.recipients.length > 200
+  }
+}
+
+export function renderEmailPreview(actor, body = {}) {
+  requireEmailAdmin(actor)
+  const subject = optionalText(body.subject, 'Subject', 180) || '(No subject)'
+  const text = optionalText(body.body, 'Message body', 15000) || ''
+  let sampleVars = {
+    name: 'Aarav Sharma',
+    first_name: 'Aarav',
+    email: 'aarav@college.edu',
+    role: 'Participant',
+    event_title: 'Winter Build Day',
+    event_day: '2026-12-26',
+    opportunity_title: 'AI Hackathon Team',
+    organization: 'Campus Circle',
+    status: 'selected',
+    team_name: 'Core Build Team'
+  }
+  if (body.audienceType) {
+    try {
+      const resolved = resolveAudience({
+        audienceType: body.audienceType,
+        audienceRefId: body.audienceRefId,
+        audienceFilter: body.audienceFilter,
+        manualRecipients: body.manualRecipients,
+        selectedEmails: body.selectedEmails
+      })
+      if (resolved.recipients[0]) {
+        const recVars = resolved.recipients[0].vars
+        sampleVars = {
+          ...sampleVars,
+          ...recVars,
+          first_name: recVars.first_name || firstNameOf(recVars.name)
+        }
+      }
+    } catch {
+      // Fallback to default sample variables when audience isn't fully configured yet.
+    }
+  }
+  const renderedSubject = sanitizeHeader(renderTemplate(subject, sampleVars), 180)
+  const renderedText = renderTemplate(text, sampleVars)
+  return {
+    sampleRecipient: { name: sampleVars.name, email: sampleVars.email },
+    subject: renderedSubject,
+    text: renderedText,
+    html: buildHtmlEmail(renderedSubject, renderedText, {
+      badge: 'Preview',
+      unsubscribeUrl: 'https://example.invalid/unsubscribe'
+    })
   }
 }
 
@@ -534,7 +634,7 @@ export function getCampaign(id, actor) {
   `).get(id)
   if (!campaign) throw new PlannerError(404, 'Email campaign not found.')
   const recipients = db.prepare(
-    'SELECT id, person_id, name, email, status, provider_message_id, error, sent_at FROM email_recipients WHERE campaign_id = ? ORDER BY id ASC'
+    'SELECT id, person_id, name, email, status, delivery_status, attempts, provider_message_id, error, sent_at FROM email_recipients WHERE campaign_id = ? ORDER BY id ASC'
   ).all(id)
   return { campaign, recipients }
 }
@@ -569,7 +669,8 @@ export async function createOrSendCampaign(actor, body = {}) {
     audienceType: body.audienceType,
     audienceRefId: body.audienceRefId,
     audienceFilter: body.audienceFilter,
-    manualRecipients
+    manualRecipients,
+    selectedEmails: body.selectedEmails
   })
 
   if (mode !== 'draft' && resolved.count === 0) {
@@ -627,7 +728,8 @@ export function editCampaign(id, actor, body = {}) {
     audienceType: body.audienceType,
     audienceRefId: body.audienceRefId,
     audienceFilter: body.audienceFilter,
-    manualRecipients
+    manualRecipients,
+    selectedEmails: body.selectedEmails
   })
   if (mode === 'schedule' && resolved.count === 0) {
     throw new PlannerError(400, 'Add at least one valid recipient before scheduling.')
@@ -782,17 +884,109 @@ export async function processDueScheduledEmails() {
   return dispatched
 }
 
+export function listTransactionalEmails(actor, { status = '', category = '', limit = 150 } = {}) {
+  requireEmailAdmin(actor)
+  const maxRows = Math.min(Math.max(Number(limit) || 150, 1), 500)
+  const clauses = []
+  const params = []
+  if (status && ['pending', 'sending', 'sent', 'failed', 'skipped', 'cancelled'].includes(status)) {
+    clauses.push('status = ?')
+    params.push(status)
+  }
+  if (category && /^[a-z0-9_]+$/.test(category)) {
+    clauses.push('category = ?')
+    params.push(category)
+  }
+  const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''
+  const rows = db.prepare(`
+    SELECT id, category, recipient_person_id, recipient_name, recipient_email,
+           subject, reference_type, reference_id, status, provider, provider_message_id,
+           delivery_status, attempts, max_attempts, scheduled_for, next_retry_at,
+           last_error, sent_at, created_at, updated_at
+    FROM transactional_emails
+    ${where}
+    ORDER BY COALESCE(scheduled_for, created_at) DESC
+    LIMIT ?
+  `).all(...params, maxRows)
+
+  const stats = db.prepare(`
+    SELECT
+      count(*) AS total,
+      sum(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+      sum(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
+      sum(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+      sum(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+      sum(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled
+    FROM transactional_emails
+  `).get()
+
+  return {
+    emails: rows,
+    stats: {
+      total: Number(stats?.total || 0),
+      pending: Number(stats?.pending || 0),
+      sent: Number(stats?.sent || 0),
+      failed: Number(stats?.failed || 0),
+      skipped: Number(stats?.skipped || 0),
+      cancelled: Number(stats?.cancelled || 0)
+    },
+    mailer: getMailerStatus()
+  }
+}
+
+export async function retryTransactionalEmail(id, actor) {
+  requireEmailAdmin(actor)
+  const existing = db.prepare('SELECT * FROM transactional_emails WHERE id = ?').get(id)
+  if (!existing) throw new PlannerError(404, 'Transactional email not found.')
+  if (!['failed', 'skipped'].includes(existing.status)) {
+    throw new PlannerError(409, 'Only failed or skipped emails can be retried.')
+  }
+  const now = new Date().toISOString()
+  db.prepare(`
+    UPDATE transactional_emails
+    SET status = 'pending', next_retry_at = NULL, last_error = '', max_attempts = max_attempts + 1, updated_at = ?
+    WHERE id = ?
+  `).run(now, id)
+  await processTransactionalQueue(10)
+  return { email: db.prepare('SELECT * FROM transactional_emails WHERE id = ?').get(id) }
+}
+
+export function cancelTransactionalEmail(id, actor) {
+  requireEmailAdmin(actor)
+  const existing = db.prepare('SELECT * FROM transactional_emails WHERE id = ?').get(id)
+  if (!existing) throw new PlannerError(404, 'Transactional email not found.')
+  if (existing.status !== 'pending') {
+    throw new PlannerError(409, 'Only pending scheduled emails can be cancelled.')
+  }
+  const now = new Date().toISOString()
+  db.prepare(`
+    UPDATE transactional_emails
+    SET status = 'cancelled', delivery_status = 'cancelled', last_error = ?, updated_at = ?
+    WHERE id = ?
+  `).run('Cancelled by ' + actor.name, now, id)
+  return { email: db.prepare('SELECT * FROM transactional_emails WHERE id = ?').get(id) }
+}
+
+export async function refreshTransactionalEmailStatus(id, actor) {
+  requireEmailAdmin(actor)
+  const result = await refreshTransactionalDeliveryStatus(id)
+  if (!result) throw new PlannerError(404, 'Transactional email not found.')
+  return result
+}
+
 export function startEmailScheduler() {
   recoverInterruptedCampaigns()
+  recoverInterruptedTransactionalEmails()
   const raw = Number(process.env.EMAIL_POLL_INTERVAL_MS || 30000)
   const intervalMs = Number.isFinite(raw) && raw >= 5000 ? raw : 30000
-  const timer = setInterval(() => {
+  const tick = () => {
+    try { syncAllEventReminders() } catch (err) { console.error('[ClubDesk Scheduler] Reminder sync error:', err?.message || err) }
     processDueScheduledEmails()
-  }, intervalMs)
+    processTransactionalQueue().catch(err => console.error('[ClubDesk Scheduler] Queue error:', err?.message || err))
+  }
+  const timer = setInterval(tick, intervalMs)
   if (typeof timer.unref === 'function') timer.unref()
-  const startup = setTimeout(() => {
-    processDueScheduledEmails()
-  }, 1500)
+  const startup = setTimeout(tick, 1500)
   if (typeof startup.unref === 'function') startup.unref()
   return () => {
     clearInterval(timer)

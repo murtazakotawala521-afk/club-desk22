@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { db, transaction } from './store.mjs'
+import {
+  cancelPendingEventReminders,
+  notifyEventCancelled,
+  notifyEventRescheduled,
+  notifyTaskAssigned,
+  notifyTaskDeadlineChanged,
+  syncEventReminders
+} from './notifications.mjs'
 
 export class PlannerError extends Error {
   constructor(status, message) {
@@ -15,7 +23,10 @@ const personById = db.prepare('SELECT id, name FROM people WHERE id = ?')
 
 export function listEvents() {
   return db.prepare(`
-    SELECT events.*, count(tasks.id) AS task_count FROM events
+    SELECT events.*,
+           count(tasks.id) AS task_count,
+           (SELECT count(*) FROM event_registrations r WHERE r.event_id = events.id AND r.status = 'registered') AS registered_count
+    FROM events
     LEFT JOIN tasks ON events.id = tasks.event_id AND tasks.archived_at IS NULL
     GROUP BY events.id ORDER BY events.day, events.title
   `).all()
@@ -66,10 +77,15 @@ export function getEvent(id, today = currentDay()) {
     WHERE tasks.event_id = ?
     ORDER BY blockers.id DESC
   `).all(id)
+  const registrationCount = db.prepare(
+    "SELECT count(*) AS count FROM event_registrations WHERE event_id = ? AND status = 'registered'"
+  ).get(id).count
   const counts = { ...summarizeTasks(tasks, today), archived: archivedRow.count }
   const progress = counts.readiness
-  const status = progress >= 90 && counts.blocked === 0 ? 'Ready' : 'In planning'
-  return { event, people, tasks, activity, blockers, counts, progress, status, today }
+  const status = event.status === 'cancelled'
+    ? 'Cancelled'
+    : (progress >= 90 && counts.blocked === 0 ? 'Ready' : 'In planning')
+  return { event, people, tasks, activity, blockers, counts, progress, status, today, registrationCount }
 }
 
 export function buildDashboard(today = currentDay()) {
@@ -100,10 +116,16 @@ export function buildDashboard(today = currentDay()) {
   const eventProgress = events.map(event => {
     const evTasks = activeTasks.filter(task => task.event_id === event.id)
     const stats = summarizeTasks(evTasks, today)
+    const registeredCount = db.prepare(
+      "SELECT count(*) AS c FROM event_registrations WHERE event_id = ? AND status = 'registered'"
+    ).get(event.id).c
     return {
       ...event,
       ...stats,
-      status: stats.readiness >= 90 && stats.blocked === 0 ? 'Ready' : 'In planning'
+      registered_count: registeredCount,
+      status: event.status === 'cancelled'
+        ? 'Cancelled'
+        : (stats.readiness >= 90 && stats.blocked === 0 ? 'Ready' : 'In planning')
     }
   })
 
@@ -162,16 +184,90 @@ function dayValue(day) {
 }
 
 function log(taskId, actor, action, note) {
-  db.prepare('INSERT INTO activity (task_id, member_id, action, note, created_at) VALUES (?, ?, ?, ?, ?)')
+  const res = db.prepare('INSERT INTO activity (task_id, member_id, action, note, created_at) VALUES (?, ?, ?, ?, ?)')
     .run(taskId, actor.id, action, note, new Date().toISOString())
+  return Number(res.lastInsertRowid)
 }
 
-export function createEvent(actor, { title, goal, day } = {}) {
+function optionalTime(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return ''
+  const trimmed = String(value).trim()
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(trimmed)) {
+    throw new PlannerError(400, 'Enter a valid start time (HH:MM, 24-hour format).')
+  }
+  return trimmed
+}
+
+function optionalCapacity(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return null
+  const num = Number(value)
+  if (!Number.isInteger(num) || num < 1 || num > 100000) {
+    throw new PlannerError(400, 'Event capacity must be a whole number between 1 and 100000.')
+  }
+  return num
+}
+
+export function createEvent(actor, { title, goal, day, capacity, startTime, location } = {}) {
   requireManager(actor)
   const id = randomUUID()
-  db.prepare('INSERT INTO events VALUES (?, ?, ?, ?)').run(
-    id, requiredText(title, 'Event name', 90), requiredText(goal, 'Event goal', 280), dayValue(day)
+  const cleanCapacity = optionalCapacity(capacity)
+  const cleanTime = optionalTime(startTime)
+  const cleanLocation = optionalText(location, 'Event location', 180)
+  db.prepare(
+    "INSERT INTO events (id, title, goal, day, status, capacity, start_time, location) VALUES (?, ?, ?, ?, 'scheduled', ?, ?, ?)"
+  ).run(
+    id, requiredText(title, 'Event name', 90), requiredText(goal, 'Event goal', 280), dayValue(day),
+    cleanCapacity, cleanTime, cleanLocation
   )
+  return getEvent(id)
+}
+
+export function editEvent(id, actor, { title, goal, day, capacity, startTime, location } = {}) {
+  requireManager(actor)
+  const existing = eventById.get(id)
+  if (!existing) throw new PlannerError(404, 'Event not found.')
+  const cleanTitle = requiredText(title, 'Event name', 90)
+  const cleanGoal = requiredText(goal, 'Event goal', 280)
+  const cleanDay = dayValue(day)
+  const cleanCapacity = optionalCapacity(capacity)
+  const cleanTime = optionalTime(startTime)
+  const cleanLocation = optionalText(location, 'Event location', 180)
+
+  const scheduleChanged = cleanDay !== existing.day ||
+    cleanTime !== (existing.start_time || '') ||
+    cleanLocation !== (existing.location || '')
+
+  transaction(() => {
+    db.prepare(`
+      UPDATE events
+      SET title = ?, goal = ?, day = ?, capacity = ?, start_time = ?, location = ?
+      WHERE id = ?
+    `).run(cleanTitle, cleanGoal, cleanDay, cleanCapacity, cleanTime, cleanLocation, id)
+  })
+
+  if (scheduleChanged && existing.status === 'scheduled') {
+    const updated = eventById.get(id)
+    notifyEventRescheduled(updated, {
+      oldDay: existing.day,
+      oldStartTime: existing.start_time || '',
+      oldLocation: existing.location || ''
+    })
+  }
+  return getEvent(id)
+}
+
+export function cancelEvent(id, actor) {
+  requireManager(actor)
+  const existing = eventById.get(id)
+  if (!existing) throw new PlannerError(404, 'Event not found.')
+  if (existing.status === 'cancelled') throw new PlannerError(409, 'This event is already cancelled.')
+  const cancelledAt = new Date().toISOString()
+  transaction(() => {
+    db.prepare("UPDATE events SET status = 'cancelled', cancelled_at = ? WHERE id = ?").run(cancelledAt, id)
+    cancelPendingEventReminders(id)
+  })
+  const updated = eventById.get(id)
+  notifyEventCancelled(updated)
   return getEvent(id)
 }
 
@@ -187,18 +283,29 @@ function resolveOwner(ownerId) {
 
 export function createTask(eventId, actor, { title, description, due, essential, ownerId } = {}) {
   requireManager(actor)
-  if (!eventById.get(eventId)) throw new PlannerError(404, 'Event not found.')
+  const event = eventById.get(eventId)
+  if (!event) throw new PlannerError(404, 'Event not found.')
   if (typeof essential !== 'boolean') throw new PlannerError(400, 'Specify whether the task is essential.')
   const owner = resolveOwner(ownerId)
+  const cleanTitle = requiredText(title, 'Task name', 120)
+  const cleanDue = dayValue(due)
   const cleanDescription = optionalText(description, 'Task description', 1000)
   const id = randomUUID()
-  return transaction(() => {
+  const { result, activityId, task } = transaction(() => {
     db.prepare("INSERT INTO tasks (id, event_id, title, owner_id, due, status, essential, note, description) VALUES (?, ?, ?, ?, ?, 'open', ?, '', ?)").run(
-      id, eventId, requiredText(title, 'Task name', 120), owner ? owner.id : null, dayValue(due), Number(essential), cleanDescription
+      id, eventId, cleanTitle, owner ? owner.id : null, cleanDue, Number(essential), cleanDescription
     )
-    log(id, actor, 'created', owner ? 'Assigned to ' + owner.name : '')
-    return getEvent(eventId)
+    const actId = log(id, actor, 'created', owner ? 'Assigned to ' + owner.name : '')
+    const createdTask = taskById.get(id)
+    if (owner) {
+      notifyTaskAssigned({ task: createdTask, event, ownerId: owner.id, actor, activityRef: String(actId) })
+      syncEventReminders(eventId)
+    }
+    return { result: getEvent(eventId), activityId: actId, task: createdTask }
   })
+  void activityId
+  void task
+  return result
 }
 
 export function editTask(id, actor, { title, description, due, ownerId } = {}) {
@@ -209,18 +316,30 @@ export function editTask(id, actor, { title, description, due, ownerId } = {}) {
   const resolvedOwner = ownerId === undefined ? undefined : resolveOwner(ownerId)
   return transaction(() => {
     const task = requireActiveTask(id)
+    const event = eventById.get(task.event_id)
     const nextOwnerId = resolvedOwner === undefined ? task.owner_id : (resolvedOwner ? resolvedOwner.id : null)
+    const ownerChanged = nextOwnerId !== task.owner_id
+    const dueChanged = cleanDue !== task.due
     const changes = []
     if (cleanTitle !== task.title) changes.push('title')
     if (cleanDescription !== (task.description || '')) changes.push('description')
-    if (cleanDue !== task.due) changes.push('due date')
-    if (nextOwnerId !== task.owner_id) {
+    if (dueChanged) changes.push('due date')
+    if (ownerChanged) {
       changes.push('owner (' + (resolvedOwner ? resolvedOwner.name : 'Unassigned') + ')')
     }
     db.prepare('UPDATE tasks SET title = ?, description = ?, due = ?, owner_id = ? WHERE id = ?').run(
       cleanTitle, cleanDescription, cleanDue, nextOwnerId, id
     )
-    log(id, actor, 'edited', changes.length ? 'Updated ' + changes.join(', ') : 'Saved task details')
+    const actId = log(id, actor, 'edited', changes.length ? 'Updated ' + changes.join(', ') : 'Saved task details')
+    const updatedTask = taskById.get(id)
+    if (event) {
+      if (ownerChanged && nextOwnerId) {
+        notifyTaskAssigned({ task: updatedTask, event, ownerId: nextOwnerId, actor, activityRef: String(actId) })
+        syncEventReminders(event.id)
+      } else if (dueChanged && nextOwnerId) {
+        notifyTaskDeadlineChanged({ task: updatedTask, event, oldDue: task.due, newDue: cleanDue, actor })
+      }
+    }
     return getEvent(task.event_id)
   })
 }
@@ -231,8 +350,15 @@ export function assignTask(id, actor, { ownerId } = {}) {
   const owner = resolveOwner(ownerId)
   return transaction(() => {
     const task = requireActiveTask(id)
-    db.prepare('UPDATE tasks SET owner_id = ? WHERE id = ?').run(owner ? owner.id : null, id)
-    log(id, actor, owner ? 'assigned' : 'unassigned', owner ? 'Assigned to ' + owner.name : 'Set to Unassigned')
+    const event = eventById.get(task.event_id)
+    const nextOwnerId = owner ? owner.id : null
+    const ownerChanged = nextOwnerId !== task.owner_id
+    db.prepare('UPDATE tasks SET owner_id = ? WHERE id = ?').run(nextOwnerId, id)
+    const actId = log(id, actor, owner ? 'assigned' : 'unassigned', owner ? 'Assigned to ' + owner.name : 'Set to Unassigned')
+    if (ownerChanged && nextOwnerId && event) {
+      notifyTaskAssigned({ task: taskById.get(id), event, ownerId: nextOwnerId, actor, activityRef: String(actId) })
+      syncEventReminders(event.id)
+    }
     return getEvent(task.event_id)
   })
 }

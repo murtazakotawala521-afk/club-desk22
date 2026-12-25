@@ -1,3 +1,4 @@
+import './env.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -9,7 +10,12 @@ export const db = new DatabaseSync(databasePath)
 db.exec(`
   PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS events (
-    id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, day TEXT NOT NULL
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, day TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    capacity INTEGER DEFAULT NULL,
+    start_time TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    cancelled_at TEXT DEFAULT NULL
   );
   CREATE TABLE IF NOT EXISTS people (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, responsibility TEXT NOT NULL
@@ -37,6 +43,18 @@ db.exec(`
     resolution TEXT NOT NULL DEFAULT '',
     resolved_by TEXT REFERENCES people(id) DEFAULT NULL,
     resolved_at TEXT DEFAULT NULL
+  );
+  CREATE TABLE IF NOT EXISTS event_registrations (
+    id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL REFERENCES events(id),
+    person_id TEXT REFERENCES people(id) DEFAULT NULL,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('registered','cancelled','waitlisted')) DEFAULT 'registered',
+    registered_at TEXT NOT NULL,
+    cancelled_at TEXT DEFAULT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(event_id, email)
   );
   CREATE TABLE IF NOT EXISTS student_profiles (
     person_id TEXT PRIMARY KEY REFERENCES people(id),
@@ -124,7 +142,9 @@ db.exec(`
     location_or_link TEXT NOT NULL,
     notes TEXT NOT NULL DEFAULT '',
     scheduled_by TEXT NOT NULL REFERENCES people(id),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    updated_at TEXT DEFAULT NULL,
+    status TEXT NOT NULL DEFAULT 'scheduled'
   );
   CREATE TABLE IF NOT EXISTS recruitment_teams (
     id TEXT PRIMARY KEY,
@@ -167,7 +187,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     created_by TEXT NOT NULL REFERENCES people(id),
     audience_type TEXT NOT NULL CHECK(audience_type IN (
-      'organizing_team','event_team','opportunity_applicants','recruitment_team','all_students','manual'
+      'organizing_team','event_team','event_participants','opportunity_applicants','recruitment_team','all_students','manual'
     )),
     audience_ref_id TEXT DEFAULT NULL,
     audience_filter TEXT NOT NULL DEFAULT '',
@@ -199,13 +219,55 @@ db.exec(`
     rendered_body TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK(status IN ('pending','sent','failed','skipped')) DEFAULT 'pending',
     provider_message_id TEXT NOT NULL DEFAULT '',
+    delivery_status TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT DEFAULT NULL,
     error TEXT NOT NULL DEFAULT '',
     sent_at TEXT DEFAULT NULL,
     UNIQUE(campaign_id, email)
   );
+  CREATE TABLE IF NOT EXISTS email_preferences (
+    email TEXT PRIMARY KEY,
+    person_id TEXT REFERENCES people(id) DEFAULT NULL,
+    task_emails INTEGER NOT NULL CHECK(task_emails IN (0,1)) DEFAULT 1,
+    recruitment_emails INTEGER NOT NULL CHECK(recruitment_emails IN (0,1)) DEFAULT 1,
+    event_reminders INTEGER NOT NULL CHECK(event_reminders IN (0,1)) DEFAULT 1,
+    announcements INTEGER NOT NULL CHECK(announcements IN (0,1)) DEFAULT 1,
+    unsubscribed_all INTEGER NOT NULL CHECK(unsubscribed_all IN (0,1)) DEFAULT 0,
+    unsubscribe_token TEXT NOT NULL UNIQUE,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS transactional_emails (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    category TEXT NOT NULL,
+    recipient_person_id TEXT REFERENCES people(id) DEFAULT NULL,
+    recipient_name TEXT NOT NULL DEFAULT '',
+    recipient_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    text_body TEXT NOT NULL,
+    html_body TEXT NOT NULL,
+    reply_to TEXT NOT NULL DEFAULT '',
+    reference_type TEXT NOT NULL DEFAULT '',
+    reference_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('pending','sending','sent','failed','skipped','cancelled')) DEFAULT 'pending',
+    provider TEXT NOT NULL DEFAULT 'console',
+    provider_message_id TEXT NOT NULL DEFAULT '',
+    delivery_status TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    scheduled_for TEXT DEFAULT NULL,
+    next_retry_at TEXT DEFAULT NULL,
+    last_error TEXT NOT NULL DEFAULT '',
+    sent_at TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS tasks_by_event ON tasks(event_id);
   CREATE INDEX IF NOT EXISTS activity_by_task ON activity(task_id);
   CREATE INDEX IF NOT EXISTS blockers_by_task ON blockers(task_id);
+  CREATE INDEX IF NOT EXISTS registrations_by_event ON event_registrations(event_id, status);
+  CREATE INDEX IF NOT EXISTS registrations_by_email ON event_registrations(email);
   CREATE INDEX IF NOT EXISTS rounds_by_opportunity ON selection_rounds(opportunity_id);
   CREATE INDEX IF NOT EXISTS apps_by_opportunity ON opportunity_applications(opportunity_id);
   CREATE INDEX IF NOT EXISTS apps_by_applicant ON opportunity_applications(applicant_id);
@@ -214,26 +276,94 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS team_members_by_team ON recruitment_team_members(team_id);
   CREATE INDEX IF NOT EXISTS email_campaigns_by_status ON email_campaigns(status, scheduled_for);
   CREATE INDEX IF NOT EXISTS email_recipients_by_campaign ON email_recipients(campaign_id);
+  CREATE INDEX IF NOT EXISTS transactional_by_status ON transactional_emails(status, scheduled_for, next_retry_at);
+  CREATE INDEX IF NOT EXISTS transactional_by_ref ON transactional_emails(reference_type, reference_id);
+  CREATE INDEX IF NOT EXISTS transactional_by_msg_id ON transactional_emails(provider_message_id);
 `)
 
-const taskColumns = db.prepare('PRAGMA table_info(tasks)').all()
-if (!taskColumns.some(column => column.name === 'description')) {
-  db.exec("ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+function ensureColumn(table, name, definition) {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all()
+  if (!columns.some(column => column.name === name)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`)
+  }
 }
-if (!taskColumns.some(column => column.name === 'archived_at')) {
-  db.exec('ALTER TABLE tasks ADD COLUMN archived_at TEXT DEFAULT NULL')
-}
-if (!taskColumns.some(column => column.name === 'review_status')) {
-  db.exec('ALTER TABLE tasks ADD COLUMN review_status TEXT DEFAULT NULL')
-}
-if (!taskColumns.some(column => column.name === 'review_note')) {
-  db.exec("ALTER TABLE tasks ADD COLUMN review_note TEXT NOT NULL DEFAULT ''")
-}
-if (!taskColumns.some(column => column.name === 'reviewed_by')) {
-  db.exec('ALTER TABLE tasks ADD COLUMN reviewed_by TEXT REFERENCES people(id) DEFAULT NULL')
-}
-if (!taskColumns.some(column => column.name === 'reviewed_at')) {
-  db.exec('ALTER TABLE tasks ADD COLUMN reviewed_at TEXT DEFAULT NULL')
+
+// Safe idempotent column migrations for existing databases
+ensureColumn('tasks', 'description', "TEXT NOT NULL DEFAULT ''")
+ensureColumn('tasks', 'archived_at', 'TEXT DEFAULT NULL')
+ensureColumn('tasks', 'review_status', 'TEXT DEFAULT NULL')
+ensureColumn('tasks', 'review_note', "TEXT NOT NULL DEFAULT ''")
+ensureColumn('tasks', 'reviewed_by', 'TEXT REFERENCES people(id) DEFAULT NULL')
+ensureColumn('tasks', 'reviewed_at', 'TEXT DEFAULT NULL')
+
+ensureColumn('events', 'status', "TEXT NOT NULL DEFAULT 'scheduled'")
+ensureColumn('events', 'capacity', 'INTEGER DEFAULT NULL')
+ensureColumn('events', 'start_time', "TEXT NOT NULL DEFAULT ''")
+ensureColumn('events', 'location', "TEXT NOT NULL DEFAULT ''")
+ensureColumn('events', 'cancelled_at', 'TEXT DEFAULT NULL')
+
+ensureColumn('interviews', 'updated_at', 'TEXT DEFAULT NULL')
+ensureColumn('interviews', 'status', "TEXT NOT NULL DEFAULT 'scheduled'")
+
+ensureColumn('email_recipients', 'delivery_status', "TEXT NOT NULL DEFAULT ''")
+ensureColumn('email_recipients', 'attempts', 'INTEGER NOT NULL DEFAULT 0')
+ensureColumn('email_recipients', 'next_retry_at', 'TEXT DEFAULT NULL')
+
+// Upgrade email_campaigns CHECK constraint safely if 'event_participants' is missing.
+const campaignSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'email_campaigns'").get()?.sql || ''
+if (campaignSchema && !campaignSchema.includes("'event_participants'")) {
+  db.exec('PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON; BEGIN;')
+  try {
+    db.exec(`
+      ALTER TABLE email_campaigns RENAME TO email_campaigns_old;
+      CREATE TABLE email_campaigns (
+        id TEXT PRIMARY KEY,
+        created_by TEXT NOT NULL REFERENCES people(id),
+        audience_type TEXT NOT NULL CHECK(audience_type IN (
+          'organizing_team','event_team','event_participants','opportunity_applicants','recruitment_team','all_students','manual'
+        )),
+        audience_ref_id TEXT DEFAULT NULL,
+        audience_filter TEXT NOT NULL DEFAULT '',
+        audience_label TEXT NOT NULL DEFAULT '',
+        reply_to TEXT NOT NULL DEFAULT '',
+        template_id TEXT REFERENCES email_templates(id) ON DELETE SET NULL DEFAULT NULL,
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        manual_recipients TEXT NOT NULL DEFAULT '',
+        provider TEXT NOT NULL DEFAULT 'console',
+        status TEXT NOT NULL CHECK(status IN ('draft','scheduled','sending','sent','partial','failed','cancelled')) DEFAULT 'draft',
+        scheduled_for TEXT DEFAULT NULL,
+        sent_at TEXT DEFAULT NULL,
+        recipient_count INTEGER NOT NULL DEFAULT 0,
+        sent_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO email_campaigns (
+        id, created_by, audience_type, audience_ref_id, audience_filter, audience_label,
+        reply_to, template_id, subject, body, manual_recipients, provider, status,
+        scheduled_for, sent_at, recipient_count, sent_count, failed_count, skipped_count,
+        last_error, created_at, updated_at
+      )
+      SELECT
+        id, created_by, audience_type, audience_ref_id, audience_filter, audience_label,
+        reply_to, template_id, subject, body, manual_recipients, provider, status,
+        scheduled_for, sent_at, recipient_count, sent_count, failed_count, skipped_count,
+        last_error, created_at, updated_at
+      FROM email_campaigns_old;
+      DROP TABLE email_campaigns_old;
+      CREATE INDEX IF NOT EXISTS email_campaigns_by_status ON email_campaigns(status, scheduled_for);
+      COMMIT;
+    `)
+  } catch (error) {
+    db.exec('ROLLBACK;')
+    throw error
+  } finally {
+    db.exec('PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;')
+  }
 }
 
 export function transaction(work) {
@@ -251,7 +381,9 @@ export function transaction(work) {
 if (!db.prepare('SELECT 1 FROM events LIMIT 1').get()) {
   const fixture = process.env.CLUB_FIXTURE || new URL('../fixtures/club.json', import.meta.url)
   const { people, events } = JSON.parse(readFileSync(fixture, 'utf8'))
-  const insertEvent = db.prepare('INSERT INTO events VALUES (?,?,?,?)')
+  const insertEvent = db.prepare(
+    "INSERT INTO events (id, title, goal, day, status, capacity, start_time, location) VALUES (?,?,?,?,'scheduled',?,?,?)"
+  )
   const insertPerson = db.prepare('INSERT INTO people VALUES (?,?,?,?)')
   const insertTask = db.prepare('INSERT INTO tasks (id, event_id, title, owner_id, due, status, essential, note, description) VALUES (?,?,?,?,?,?,?,?,?)')
   const insertActivity = db.prepare('INSERT INTO activity (task_id, member_id, action, note, created_at) VALUES (?,?,?,?,?)')
@@ -260,7 +392,15 @@ if (!db.prepare('SELECT 1 FROM events LIMIT 1').get()) {
       insertPerson.run(person.id, person.name, person.role, person.responsibility)
     }
     for (const event of events) {
-      insertEvent.run(event.id, event.title, event.goal, event.day)
+      insertEvent.run(
+        event.id,
+        event.title,
+        event.goal,
+        event.day,
+        event.capacity ?? null,
+        event.startTime || '',
+        event.location || ''
+      )
       for (const task of event.tasks) {
         insertTask.run(task.id, event.id, task.title, task.ownerId, task.due, task.status, Number(task.essential), task.note, task.description || '')
         if (task.ownerId && task.note) {
@@ -301,42 +441,61 @@ if (openBlockedTasks.length) {
   })
 }
 
-// Seed reusable starter email templates only when the templates table is empty.
-if (!db.prepare('SELECT 1 FROM email_templates LIMIT 1').get()) {
-  const defaultCreator = db.prepare("SELECT id FROM people WHERE role IN ('Secretary', 'Event lead') ORDER BY CASE role WHEN 'Secretary' THEN 0 ELSE 1 END LIMIT 1").get()
-    || db.prepare('SELECT id FROM people LIMIT 1').get()
-  if (defaultCreator) {
-    const now = new Date().toISOString()
-    const insertTpl = db.prepare(
-      'INSERT INTO email_templates (id, name, category, subject, body, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-    )
-    const starterTemplates = [
-      [
-        'tpl-event-checkin',
-        'Event Prep Check-In',
-        'Events',
-        'Quick check-in: {{event_title}} ({{event_day}})',
-        'Hi {{first_name}},\n\nAs we get closer to {{event_title}} on {{event_day}}, please review your assigned tasks on Club Desk and submit updates or flag any blockers early.\n\nThank you for helping everything run smoothly!\n\n— Club Desk Organizing Team'
-      ],
-      [
-        'tpl-applicant-update',
-        'Applicant Status Update',
-        'Selection',
-        'Update on your application for {{opportunity_title}}',
-        'Hi {{first_name}},\n\nThank you for applying to {{opportunity_title}} ({{organization}}).\n\nYour current application status is: {{status}}.\n\nPlease sign in to Club Desk -> My Applications for full details and next steps.\n\nBest regards,\nClub Desk Team'
-      ],
-      [
-        'tpl-team-announcement',
-        'General Club Announcement',
-        'General',
-        'Club Desk Announcement',
-        'Hi {{first_name}},\n\nWe wanted to share an important update with you from Campus Circle.\n\n[Write your announcement here]\n\nIf you have any questions, simply reply to this email.\n\nBest,\nClub Desk Team'
-      ]
+// Seed reusable starter email templates idempotently (preserving any user edits).
+const defaultCreator = db.prepare("SELECT id FROM people WHERE role IN ('Secretary', 'Event lead') ORDER BY CASE role WHEN 'Secretary' THEN 0 ELSE 1 END LIMIT 1").get()
+  || db.prepare('SELECT id FROM people LIMIT 1').get()
+if (defaultCreator) {
+  const now = new Date().toISOString()
+  const insertTpl = db.prepare(
+    'INSERT OR IGNORE INTO email_templates (id, name, category, subject, body, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  )
+  const starterTemplates = [
+    [
+      'tpl-event-checkin',
+      'Event Prep Check-In',
+      'Events',
+      'Quick check-in: {{event_title}} ({{event_day}})',
+      'Hi {{first_name}},\n\nAs we get closer to {{event_title}} on {{event_day}}, please review your assigned tasks on Club Desk and submit updates or flag any blockers early.\n\nThank you for helping everything run smoothly!\n\n— Club Desk Organizing Team'
+    ],
+    [
+      'tpl-applicant-update',
+      'Applicant Status Update',
+      'Selection',
+      'Update on your application for {{opportunity_title}}',
+      'Hi {{first_name}},\n\nThank you for applying to {{opportunity_title}} ({{organization}}).\n\nYour current application status is: {{status}}.\n\nPlease sign in to Club Desk -> My Applications for full details and next steps.\n\nBest regards,\nClub Desk Team'
+    ],
+    [
+      'tpl-team-announcement',
+      'General Club Announcement',
+      'General',
+      'Club Desk Announcement',
+      'Hi {{first_name}},\n\nWe wanted to share an important update with you from Campus Circle.\n\n[Write your announcement here]\n\nIf you have any questions, simply reply to this email.\n\nBest,\nClub Desk Team'
+    ],
+    [
+      'tpl-task-assignment',
+      'Task Assignment Notice',
+      'Tasks',
+      'New task assigned: {{event_title}}',
+      'Hi {{first_name}},\n\nYou have been assigned a task for {{event_title}} (Event date: {{event_day}}).\n\nPlease open Club Desk to review the description, deadline, and submit evidence once complete.\n\nThank you,\nClub Desk Organizing Team'
+    ],
+    [
+      'tpl-interview-invite',
+      'Interview Invitation',
+      'Selection',
+      'Interview scheduled for {{opportunity_title}}',
+      'Hi {{first_name}},\n\nWe would like to invite you to an interview for {{opportunity_title}} ({{organization}}).\n\nPlease sign in to Club Desk -> My Applications to view your exact date, time, location or meeting link, and preparation notes.\n\nBest regards,\nClub Desk Selection Team'
+    ],
+    [
+      'tpl-event-participant-reminder',
+      'Event Participant Reminder',
+      'Events',
+      'Reminder: {{event_title}} is coming up on {{event_day}}',
+      'Hi {{first_name}},\n\nJust a friendly reminder that you are registered for {{event_title}} on {{event_day}}.\n\nWe look forward to seeing you there! If your plans change, please cancel your registration so we can free your spot.\n\nWarm regards,\nClub Desk Team'
     ]
-    transaction(() => {
-      for (const [id, name, category, subject, body] of starterTemplates) {
-        insertTpl.run(id, name, category, subject, body, defaultCreator.id, now, now)
-      }
-    })
-  }
+  ]
+  transaction(() => {
+    for (const [id, name, category, subject, body] of starterTemplates) {
+      insertTpl.run(id, name, category, subject, body, defaultCreator.id, now, now)
+    }
+  })
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { db, transaction } from './store.mjs'
 import { manages, PlannerError } from './planner.mjs'
+import { notifyApplicationStatusChanged, notifyInterviewScheduled } from './notifications.mjs'
 
 const oppById = db.prepare('SELECT * FROM opportunities WHERE id = ?')
 const roundById = db.prepare('SELECT * FROM selection_rounds WHERE id = ?')
@@ -320,6 +321,7 @@ export function publishRoundResults(roundId, actor) {
   requireOrganizer(actor)
   const round = roundById.get(roundId)
   if (!round) throw new PlannerError(404, 'Round not found.')
+  const opp = oppById.get(round.opportunity_id)
   return transaction(() => {
     db.prepare('UPDATE selection_rounds SET results_published = 1 WHERE id = ?').run(roundId)
     const results = db.prepare('SELECT * FROM candidate_round_results WHERE round_id = ?').all(roundId)
@@ -335,6 +337,16 @@ export function publishRoundResults(roundId, actor) {
         SET published_status = ?, published_feedback = ?, final_published = ?, updated_at = ?
         WHERE id = ?
       `).run(pubStatus, r.public_feedback || '', isFinal, now, app.id)
+      if (opp && (!round.results_published || app.published_status !== pubStatus || (r.public_feedback || '') !== (app.published_feedback || ''))) {
+        notifyApplicationStatusChanged({
+          application: app,
+          opportunity: opp,
+          status: pubStatus,
+          roundTitle: round.title,
+          publicFeedback: r.public_feedback || '',
+          versionKey: `pub-${roundId}`
+        })
+      }
     }
     logOpp(round.opportunity_id, actor, 'published_round', 'Published results for ' + round.title)
     return getSelectionCenter(round.opportunity_id, actor)
@@ -387,6 +399,12 @@ export function applyToOpportunity(opportunityId, actor, body = {}) {
       db.prepare("INSERT INTO candidate_round_results (application_id, round_id, status) VALUES (?, ?, 'pending')").run(appId, firstRound.id)
     }
     logOpp(opportunityId, actor, 'applied', opp.title)
+    notifyApplicationStatusChanged({
+      application: appById.get(appId),
+      opportunity: opp,
+      status: 'applied',
+      roundTitle: firstRound ? db.prepare('SELECT title FROM selection_rounds WHERE id = ?').get(firstRound.id)?.title || '' : ''
+    })
     return { applicationId: appId, opportunityId, status: 'applied', createdAt: now }
   })
 }
@@ -484,6 +502,17 @@ export function submitAssessment(applicationId, actor, { submission } = {}) {
     db.prepare("UPDATE opportunity_applications SET status = 'assessment_submitted', published_status = 'assessment_submitted', updated_at = ? WHERE id = ?")
       .run(now, applicationId)
     logOpp(app.opportunity_id, actor, 'assessment_submitted', 'Submitted round assessment')
+    const opp = oppById.get(app.opportunity_id)
+    const round = roundById.get(app.current_round_id)
+    if (opp) {
+      notifyApplicationStatusChanged({
+        application: app,
+        opportunity: opp,
+        status: 'assessment_submitted',
+        roundTitle: round?.title || '',
+        versionKey: now
+      })
+    }
   })
   return getMyApplications(actor)
 }
@@ -627,6 +656,24 @@ export function evaluateCandidate(applicationId, actor, body = {}) {
       'evaluated_candidate',
       app.snapshot_name + ' -> ' + body.status + (criteriaNote ? ' (' + criteriaNote + ')' : '')
     )
+
+    // Notify applicant strictly when candidate-facing (published or assessment_pending).
+    // Never leak internalNotes — only publicFeedback is passed.
+    const opp = oppById.get(app.opportunity_id)
+    const shouldNotify = opp && (
+      (isPublishedNow && (body.status !== app.published_status || publishResult)) ||
+      (body.status === 'assessment_pending' && body.status !== app.status)
+    )
+    if (shouldNotify) {
+      notifyApplicationStatusChanged({
+        application: app,
+        opportunity: opp,
+        status: body.status,
+        roundTitle: targetRound?.title || '',
+        publicFeedback,
+        versionKey: publishResult ? now : ''
+      })
+    }
     return { ...getSelectionCenter(app.opportunity_id, actor), criteriaNote }
   })
 }
@@ -645,9 +692,9 @@ export function scheduleInterview(applicationId, actor, body = {}) {
 
   return transaction(() => {
     db.prepare(`
-      INSERT INTO interviews (id, application_id, round_id, scheduled_for, location_or_link, notes, scheduled_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, applicationId, roundId, scheduledFor, locationOrLink, notes, actor.id, now)
+      INSERT INTO interviews (id, application_id, round_id, scheduled_for, location_or_link, notes, scheduled_by, created_at, updated_at, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled')
+    `).run(id, applicationId, roundId, scheduledFor, locationOrLink, notes, actor.id, now, now)
     if (roundId) {
       db.prepare(`
         INSERT INTO candidate_round_results (application_id, round_id, status, evaluated_by, evaluated_at)
@@ -658,6 +705,49 @@ export function scheduleInterview(applicationId, actor, body = {}) {
     db.prepare("UPDATE opportunity_applications SET status = 'interview_scheduled', published_status = 'interview_scheduled', updated_at = ? WHERE id = ?")
       .run(now, applicationId)
     logOpp(app.opportunity_id, actor, 'scheduled_interview', app.snapshot_name + ' · ' + scheduledFor)
+    const opp = oppById.get(app.opportunity_id)
+    if (opp) {
+      notifyInterviewScheduled({
+        interview: db.prepare('SELECT * FROM interviews WHERE id = ?').get(id),
+        application: app,
+        opportunity: opp,
+        isReschedule: false
+      })
+    }
+    return getSelectionCenter(app.opportunity_id, actor)
+  })
+}
+
+export function rescheduleInterview(interviewId, actor, body = {}) {
+  requireOrganizer(actor)
+  const existing = db.prepare('SELECT * FROM interviews WHERE id = ?').get(interviewId)
+  if (!existing) throw new PlannerError(404, 'Interview not found.')
+  const app = appById.get(existing.application_id)
+  if (!app) throw new PlannerError(404, 'Application not found.')
+  const scheduledFor = requiredText(body.scheduledFor, 'Interview date and time', 80)
+  const locationOrLink = requiredText(body.locationOrLink, 'Location or meeting link', 300)
+  const notes = optionalText(body.notes, 'Interview notes', 600)
+  const now = new Date().toISOString()
+
+  return transaction(() => {
+    db.prepare(`
+      UPDATE interviews
+      SET scheduled_for = ?, location_or_link = ?, notes = ?, scheduled_by = ?, updated_at = ?, status = 'rescheduled'
+      WHERE id = ?
+    `).run(scheduledFor, locationOrLink, notes, actor.id, now, interviewId)
+    db.prepare("UPDATE opportunity_applications SET status = 'interview_scheduled', published_status = 'interview_scheduled', updated_at = ? WHERE id = ?")
+      .run(now, app.id)
+    logOpp(app.opportunity_id, actor, 'rescheduled_interview', app.snapshot_name + ' · ' + existing.scheduled_for + ' -> ' + scheduledFor)
+    const opp = oppById.get(app.opportunity_id)
+    if (opp) {
+      notifyInterviewScheduled({
+        interview: db.prepare('SELECT * FROM interviews WHERE id = ?').get(interviewId),
+        application: app,
+        opportunity: opp,
+        isReschedule: true,
+        previousScheduledFor: existing.scheduled_for
+      })
+    }
     return getSelectionCenter(app.opportunity_id, actor)
   })
 }

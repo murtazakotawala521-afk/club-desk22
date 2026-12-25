@@ -641,6 +641,10 @@ button.danger:hover { background: #FFE4E6; border-color: #FDA4AF; color: #881337
 }
 .email-recipient-preview li strong { font-size: .86rem; }
 .email-recipient-preview li small { font-size: .76rem; color: var(--muted); word-break: break-all; }
+.email-preview-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.email-recipient-check { display: flex; align-items: flex-start; gap: .55rem; font-weight: 500; cursor: pointer; }
+.email-recipient-check input[type=checkbox] { margin-top: .22rem; flex-shrink: 0; }
+.email-recipient-check span { display: grid; gap: .08rem; min-width: 0; }
 .email-list-item { align-items: center; gap: .75rem; flex-wrap: wrap; }
 .email-log-summary { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .email-body-preview { white-space: pre-wrap; margin-top: .35rem; font-size: .9rem; color: var(--ink); }

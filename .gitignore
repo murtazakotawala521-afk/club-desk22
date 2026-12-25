@@ -1,0 +1,30 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# SQLite databases and backups (protect student email data)
+data/*.sqlite
+data/*.sqlite3
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/*.sqlite-journal
+data/*.db
+data/*.db-*
+data/*.bak
+data/backups/
+*.sqlite
+*.sqlite3
+*.db
+*.bak
+*.backup
+backups/
+
+# Dependencies and logs
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db

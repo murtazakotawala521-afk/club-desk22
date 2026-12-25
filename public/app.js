@@ -758,8 +758,55 @@ function showView(next) {
   for (const tab of byId('views').querySelectorAll('button')) {
     const active = tab.dataset.view === view
     tab.setAttribute('aria-pressed', String(active))
-    byId(tab.dataset.view).hidden = !active
+    const section = byId(tab.dataset.view)
+    if (section) section.hidden = !active
   }
+  if (next === 'registrations' && canManage() && eventId) {
+    loadEventRegistrations(eventId).catch(report)
+  }
+}
+
+async function loadEventRegistrations(targetEventId) {
+  const data = await api('events/' + targetEventId + '/registrations')
+  if (eventId !== targetEventId) return
+  const { registrations, stats } = data
+  const summary = byId('registrations-summary')
+  if (summary) {
+    summary.textContent = stats.capacity
+      ? `${stats.registered}/${stats.capacity} registered (${stats.cancelled} cancelled)`
+      : `${stats.registered} registered (${stats.cancelled} cancelled)`
+  }
+  const tbody = byId('registrations-body')
+  if (!tbody) return
+  if (!registrations.length) {
+    const tr = node('tr')
+    const td = node('td', 'No participants have registered for this event yet.')
+    td.colSpan = 5
+    tr.append(td)
+    tbody.replaceChildren(tr)
+    return
+  }
+  tbody.replaceChildren(...registrations.map(r => {
+    const tr = node('tr')
+    const c1 = node('td', r.name)
+    const c2 = node('td', r.email)
+    const c3 = node('td', displayDay(r.registered_at))
+    const c4 = node('td')
+    c4.append(node('span', r.status, 'pill ' + (r.status === 'registered' ? 'approved' : 'cancelled')))
+    const c5 = node('td')
+    if (r.status === 'registered') {
+      c5.append(button('Cancel', async () => {
+        try {
+          await api('events/' + targetEventId + '/registrations/' + r.id + '/cancel', {})
+          byId('notice').classList.add('success')
+          byId('notice').textContent = 'Registration cancelled for ' + r.name + '. Pending reminders stopped.'
+          await loadEventRegistrations(targetEventId)
+        } catch (err) { report(err) }
+      }, 'danger quiet'))
+    }
+    tr.append(c1, c2, c3, c4, c5)
+    return tr
+  }))
 }
 
 function setBoardLayout(layout) {
@@ -779,7 +826,18 @@ function render(data) {
   byId('event-date').textContent = displayDay(event.day)
   byId('goal').textContent = event.goal
   byId('event-status').textContent = status
-  byId('event-status').className = 'pill ' + (status === 'Ready' ? 'approved' : 'open')
+  byId('event-status').className = 'pill ' + (status === 'Ready' ? 'approved' : (status === 'Cancelled' ? 'failed' : 'open'))
+  byId('edit-event-btn').hidden = !canManage()
+  byId('cancel-event-btn').hidden = !canManage() || event.status === 'cancelled'
+  byId('tab-registrations').hidden = !canManage()
+  const regBtn = byId('register-event-btn')
+  if (regBtn) {
+    const isFull = event.capacity !== null && event.capacity !== undefined && Number(data.registrationCount || 0) >= Number(event.capacity)
+    regBtn.disabled = event.status !== 'scheduled' || isFull
+    regBtn.textContent = event.status === 'cancelled'
+      ? 'Cancelled'
+      : (isFull ? 'Event Full' : `Register${event.capacity ? ` (${data.registrationCount || 0}/${event.capacity})` : ''}`)
+  }
   byId('progress').textContent = progress + '%'
   byId('progress-bar').value = progress
   byId('progress-bar').setAttribute('aria-label', 'Event task completion readiness')
@@ -1210,9 +1268,103 @@ function report(error) {
 
 function openCreateEventDialog() {
   setupEditor('New event', [
-    field('Event name', 'title', { max: 90 }), field('Event date', 'day', { type: 'date' }),
+    field('Event name', 'title', { max: 90 }),
+    field('Event date', 'day', { type: 'date' }),
+    field('Start time (HH:MM, optional)', 'startTime', { type: 'time', required: false }),
+    field('Location (optional)', 'location', { max: 180, required: false }),
+    field('Participant capacity (optional)', 'capacity', { type: 'number', required: false }),
     field('Event goal', 'goal', { type: 'textarea', max: 280 })
   ], 'Create event', values => api('events', values))
+}
+
+function openEditEventDialog() {
+  if (!snapshot?.event) return
+  const ev = snapshot.event
+  setupEditor('Edit event', [
+    field('Event name', 'title', { max: 90, value: ev.title }),
+    field('Event date', 'day', { type: 'date', value: ev.day }),
+    field('Start time (HH:MM, optional)', 'startTime', { type: 'time', required: false, value: ev.start_time || '' }),
+    field('Location (optional)', 'location', { max: 180, required: false, value: ev.location || '' }),
+    field('Participant capacity (optional)', 'capacity', { type: 'number', required: false, value: ev.capacity ?? '' }),
+    field('Event goal', 'goal', { type: 'textarea', max: 280, value: ev.goal || '' })
+  ], 'Save event changes', values => api('events/' + ev.id + '/edit', values))
+  pendingNotice = 'Event updated. Participants and team reminders updated if schedule changed.'
+}
+
+function openEventRegisterDialog() {
+  if (!snapshot?.event) return
+  const ev = snapshot.event
+  setupEditor('Register for ' + ev.title, [
+    node('p', `${displayDay(ev.day)}${ev.start_time ? ' at ' + ev.start_time : ''}${ev.location ? ' · ' + ev.location : ''}`, 'muted-note'),
+    field('Full name', 'name', { max: 80, value: actor?.name || '' }),
+    field('Email address', 'email', { type: 'email', max: 254, value: actor?.email || '' })
+  ], 'Confirm Registration', async values => {
+    await api('events/' + ev.id + '/register', values)
+    byId('notice').classList.add('success')
+    byId('notice').textContent = 'Registered for ' + ev.title + '! Confirmation email and reminders queued.'
+    editor.close()
+    const updated = await api('events/' + ev.id)
+    render(updated)
+  })
+}
+
+async function openEmailPreferencesDialog() {
+  const prefs = await api('email-preferences')
+  setupEditor('Email Preferences', [
+    node('p', 'Control which automated emails Club Desk sends to ' + prefs.email + '.', 'muted-note'),
+    field('Task assignment & deadline updates', 'taskEmails', { type: 'checkbox', required: false }),
+    field('Recruitment & interview notifications', 'recruitmentEmails', { type: 'checkbox', required: false }),
+    field('Event reminders (3 days, 1 day, 2 hours)', 'eventReminders', { type: 'checkbox', required: false }),
+    field('General club announcements', 'announcements', { type: 'checkbox', required: false }),
+    field('Unsubscribe from all non-essential emails', 'unsubscribedAll', { type: 'checkbox', required: false })
+  ], 'Save preferences', async values => {
+    await api('email-preferences', {
+      taskEmails: Boolean(values.taskEmails),
+      recruitmentEmails: Boolean(values.recruitmentEmails),
+      eventReminders: Boolean(values.eventReminders),
+      announcements: Boolean(values.announcements),
+      unsubscribedAll: Boolean(values.unsubscribedAll)
+    })
+    byId('notice').classList.add('success')
+    byId('notice').textContent = 'Email preferences saved.'
+    editor.close()
+  })
+  const form = byId('editor-form')
+  form.elements.taskEmails.checked = Boolean(prefs.task_emails)
+  form.elements.recruitmentEmails.checked = Boolean(prefs.recruitment_emails)
+  form.elements.eventReminders.checked = Boolean(prefs.event_reminders)
+  form.elements.announcements.checked = Boolean(prefs.announcements)
+  form.elements.unsubscribedAll.checked = Boolean(prefs.unsubscribed_all)
+}
+
+async function openMyRegistrationsDialog() {
+  const regs = await api('my-registrations')
+  const list = node('ul', undefined, 'records')
+  if (!regs.length) {
+    list.append(node('li', 'You have not registered for any events yet.'))
+  } else {
+    for (const r of regs) {
+      const li = node('li', undefined, 'dash-item')
+      const info = node('div')
+      info.append(
+        node('strong', r.event_title),
+        node('p', `${displayDay(r.event_day)}${r.start_time ? ' at ' + r.start_time : ''}${r.location ? ' · ' + r.location : ''}`)
+      )
+      const right = node('div', undefined, 'opp-actions')
+      right.append(node('span', r.status, 'pill ' + (r.status === 'registered' ? 'approved' : 'cancelled')))
+      if (r.status === 'registered') {
+        right.append(button('Cancel', async () => {
+          await api('events/' + r.event_id + '/registrations/' + r.id + '/cancel', {})
+          byId('notice').classList.add('success')
+          byId('notice').textContent = 'Cancelled registration for ' + r.event_title + '.'
+          openMyRegistrationsDialog().catch(report)
+        }, 'danger quiet'))
+      }
+      li.append(info, right)
+      list.append(li)
+    }
+  }
+  setupEditor('My Event Registrations', [list])
 }
 
 byId('landing-login-btn').addEventListener('click', () => showLogin('signin'))
@@ -1262,8 +1414,13 @@ byId('profile-btn').addEventListener('click', () => {
   const info = node('div')
   info.append(node('strong', actor.name + ' · ' + actor.role), node('small', actor.email || ''))
   card.append(avatarNode(actor, 'avatar-lg'), info)
-  const editAppProfile = button('Edit Application Profile', () => oppMod.openStudentProfileEditor().catch(report), 'primary')
-  setupEditor('Account profile', [card, node('p', 'Signed in via active Club Desk session.', 'muted-note'), editAppProfile])
+  const actionsRow = node('div', undefined, 'opp-actions')
+  actionsRow.append(
+    button('Edit Application Profile', () => oppMod.openStudentProfileEditor().catch(report), 'primary'),
+    button('My Event Registrations', () => openMyRegistrationsDialog().catch(report)),
+    button('Email Preferences', () => openEmailPreferencesDialog().catch(report))
+  )
+  setupEditor('Account profile', [card, node('p', 'Signed in via active Club Desk session.', 'muted-note'), actionsRow])
 })
 
 byId('nav-dashboard').addEventListener('click', () => openDashboard(cachedEvents).catch(report))
@@ -1335,10 +1492,22 @@ byId('assistant-form').addEventListener('submit', event => {
 })
 byId('new-event').addEventListener('click', openCreateEventDialog)
 byId('events-new-btn').addEventListener('click', openCreateEventDialog)
+byId('register-event-btn').addEventListener('click', openEventRegisterDialog)
+byId('edit-event-btn').addEventListener('click', openEditEventDialog)
+byId('cancel-event-btn').addEventListener('click', () => {
+  if (!snapshot?.event) return
+  const ev = snapshot.event
+  setupEditor('Cancel event', [
+    node('p', `Cancel "${ev.title}"? Registered participants and team members will be notified and all pending reminders will stop.`)
+  ], 'Confirm Cancel Event', () => api('events/' + ev.id + '/cancel', {}))
+  pendingNotice = 'Event cancelled. Notifications queued and reminders stopped.'
+})
 byId('new-task').addEventListener('click', () => {
   const id = eventId
   setupEditor('Add task', [
-    field('Task name', 'title', { max: 120 }), field('Due date', 'due', { type: 'date', value: snapshot.event.day }),
+    field('Task name', 'title', { max: 120 }),
+    field('Task description (optional)', 'description', { type: 'textarea', max: 1000, required: false }),
+    field('Due date', 'due', { type: 'date', value: snapshot.event.day }),
     memberField('Assign member'),
     field('Essential for event day', 'essential', { type: 'checkbox', required: false })
   ], 'Create task', values => api('events/' + id + '/tasks', {
@@ -1383,7 +1552,16 @@ editor.addEventListener('cancel', event => {
   if (byId('close-editor').disabled) event.preventDefault()
 })
 
-try { await openWorkspace(await api('session')) }
+try {
+  await openWorkspace(await api('session'))
+  const qs = new URLSearchParams(window.location.search)
+  const qsEvent = qs.get('event')
+  const qsTask = qs.get('task')
+  const qsView = qs.get('view')
+  if (qsEvent && qsTask) await openEventTask(qsEvent, qsTask)
+  else if (qsEvent) await selectEvent(qsEvent, cachedEvents)
+  else if (qsView === 'applications') await openMyApplications()
+}
 catch (error) {
   if (error.status === 401) showLanding()
   else if (actor) report(error)
