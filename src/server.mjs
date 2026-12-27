@@ -30,12 +30,14 @@ import {
   unsubscribeByToken, updatePreferencesForEmail
 } from './notifications.mjs'
 import { escapeHtml, getAppBaseUrl, verifyResendWebhookSignature } from './mailer.mjs'
+import { handleHelpChat } from './help-bot.mjs'
 
 const types = {
   '/': ['index.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
   '/opportunities.js': ['opportunities.js', 'text/javascript'],
   '/emails.js': ['emails.js', 'text/javascript'],
+  '/help-chat.js': ['help-chat.js', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
   '/images/cover-build-day.jpg': ['images/cover-build-day.jpg', 'image/jpeg'],
   '/images/cover-showcase.jpg': ['images/cover-showcase.jpg', 'image/jpeg'],
@@ -203,6 +205,14 @@ createServer(async (request, response) => {
 
     if (!pathname.startsWith('/api/')) return send(response, 404, { error: 'Route not found.' })
     const actor = actorFor(request)
+    if (pathname === '/api/help-chat') {
+      if (method !== 'POST') {
+        return send(response, 405, { success: false, error: 'Use POST for /api/help-chat.' })
+      }
+      const payload = await readJson(request, 8192)
+      const result = await handleHelpChat(actor, payload)
+      return send(response, result.status, result.body)
+    }
     if (method === 'GET' && pathname === '/api/session') return send(response, 200, actor)
     if (method === 'POST' && pathname === '/api/logout') {
       await readJson(request)
