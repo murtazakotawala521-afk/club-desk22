@@ -571,3 +571,4 @@ If a user asks about any of these, clearly state they are **not currently implem
 - **Role-specific restrictions verified:** `manages(actor)` checks `['Secretary', 'Event lead'].includes(actor.role)` for event management, task management/review, event registrations tab, Selection Center, and Email Center. Evidence submission and blocker reporting require `task.owner_id === actor.id`.
 - **Unavailable features explicitly documented:** Event Board `Ask AI` planning assistant, landing page event registration UI, monthly calendar grid, event waitlist UI, Team Management member CRUD, unpublishing rounds, password reset, and file uploads.
 - **Remaining uncertainties:** None for implemented UI workflows; email delivery mode defaults to `Console Dry-Run` (`EMAIL_DRY_RUN=true`) so real outbound email delivery is intentionally disabled in development.
+
